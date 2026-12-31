@@ -11,9 +11,17 @@
 // 3.1.0 (rampa final): no voo das manobras a camera passa para o LADO do jogador (o mortal vira um giro na tela,
 // o superman deita o corpo de verdade), na altura dele, e fecha um pouco no apice (com a camera lenta do main);
 // depois do mergulho fica olhando o respingo e gira devagar em volta de onde ele caiu.
+// 3.1.1: a altura a mais da largada (plataforma) fica nos primeiros segundos da descida e desce suave, em vez de
+// sumir de uma vez: quem fica para tras logo na largada passa por BAIXO da camera e sai pela borda de baixo, sem
+// encher a tela (antes passava na altura da lente e tinha de sumir pontilhado).
 import * as THREE from 'three';
 import { noPonto, naSuperficie } from '../jogo/pista.js';
 import { ALFA_MAX } from '../jogo/constantes.js';
+
+/** altura a mais da camera na plataforma de largada (m): fica ate SEGURA s depois da largada e desce em DESCE s */
+const SUBIDA_LARGADA = 1.4;
+const SEGURA = 2.2;
+const DESCE = 2;
 
 /** @param {THREE.PerspectiveCamera} camera */
 export function criarCamera(camera) {
@@ -33,6 +41,8 @@ export function criarCamera(camera) {
   let tt = 0;
   let uCam = 0;
   let orbita = false;
+  /** s desde a largada (a altura a mais da plataforma desce com ele) */
+  let tLargada = 99;
 
   /**
    * @param {import('../jogo/corrida.js').Corrida} c
@@ -48,6 +58,10 @@ export function criarCamera(camera) {
     let suave = 6;
     let velTremor = 0;
     alvoCima.copy(CIMA);
+    if (k.estado === 'pronto') tLargada = 0;
+    else tLargada += dt;
+    const fd = Math.min(1, Math.max(0, (tLargada - SEGURA) / DESCE));
+    const subida = SUBIDA_LARGADA * (1 - fd * fd * (3 - 2 * fd));
     if (k.estado === 'calha' || k.estado === 'pronto') {
       const v = k.v;
       suave = 14;
@@ -66,10 +80,8 @@ export function criarCamera(camera) {
       alvoOlhar.set(f.x * 0.5 + posJog.x * 0.5, f.y * 0.5 + posJog.y * 0.5 + 0.55, f.z * 0.5 + posJog.z * 0.5);
       // "para cima" inclinado com a parede (mais da metade do angulo)
       alvoCima.set(normX * 0.6, normY * 0.6 + 0.4, normZ * 0.6).normalize();
-      if (k.estado === 'pronto') {
-        alvoPos.y += 1.4;
-        suave = 4;
-      }
+      if (k.estado === 'pronto') suave = 4;
+      alvoPos.y += subida;
       fovExtra += (Math.min(22, Math.max(0, (v - 18) * 0.55)) - fovExtra) * Math.min(1, dt * 2.5);
       velTremor = Math.max(0, Math.min(1, (v - 36) / 18));
     } else if (k.estado === 'ar' && k.final) {
@@ -159,7 +171,8 @@ export function criarCamera(camera) {
     atualizar,
     /** @param {number} f 0..1 */
     tremer(f) { tremor = Math.max(tremor, f); },
-    reiniciar() { primeiro = true; fovExtra = 0; ang = 0; uCam = 0; orbita = false; },
+    /** rodada nova: comeca na plataforma, com a camera alta (no ?filme a corrida ja larga no 1o quadro) */
+    reiniciar() { primeiro = true; fovExtra = 0; ang = 0; uCam = 0; orbita = false; tLargada = 0; },
     pos,
     get fovExtra() { return fovExtra; },
   };

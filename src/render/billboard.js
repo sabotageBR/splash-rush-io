@@ -3,6 +3,10 @@
 // personagem e boia da frente sem briga de profundidade). Dois modos: "cilindrico" (cenario: gira so
 // em volta do eixo Y) e "esferico" (corredores: sempre de frente para a camera). Recorte por alfa (os
 // sprites tem contorno escuro: o recorte duro fica limpo e a profundidade resolve a ordem).
+//
+// 3.1.1 (Y8: "inflatable rings ... duplicated"): o deslocamento para a camera anda ao longo do raio de visao (so a
+// profundidade muda). Antes ele so somava no z, e a perspectiva deixava a borda da frente da boia maior e mais baixa
+// que a boia de tras: cada corredor parecia ter duas boias.
 import * as THREE from 'three';
 
 const VERT = /* glsl */ `
@@ -16,7 +20,11 @@ varying vec2 vUv;
 varying float vFade;
 #include <fog_pars_vertex>
 void main() {
+#ifdef CENTRADO
+  vec2 q = position.xy * aTam;
+#else
   vec2 q = vec2(position.x * aTam.x, (position.y + 0.5) * aTam.y);
+#endif
   float cs = cos(aGiro);
   float sn = sin(aGiro);
   q = vec2(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
@@ -28,7 +36,9 @@ void main() {
 #else
   vec4 mvPosition = viewMatrix * vec4(aPos, 1.0);
   mvPosition.xy += q;
-  mvPosition.z += aDesloc;
+  // deslocamento para a camera AO LONGO DO RAIO de visao: muda so a profundidade, nunca o tamanho nem o lugar na
+  // tela. Somar so no z deixava a borda da frente da boia maior e mais baixa que a boia de tras (boia em dobro).
+  if (aDesloc != 0.0 && mvPosition.z < -0.05) mvPosition.xyz *= min(mvPosition.z + aDesloc, -0.05) / mvPosition.z;
 #endif
   gl_Position = projectionMatrix * mvPosition;
   vUv = vec2(aUV.x + uv.x * aUV.z, aUV.y + uv.y * aUV.w);
@@ -45,18 +55,25 @@ varying float vFade;
 #include <fog_pars_fragment>
 void main() {
   vec4 c = texture2D(map, vUv);
+#ifdef TRANSPARENTE
+  // transparente: esmaece na propria transparencia
+  c.a *= vFade;
+#endif
   if (c.a < corte) discard;
+#ifndef TRANSPARENTE
   // esmaecer sem ordenar transparencia: pontilhado ordenado 4x4 (some aos poucos, sem encolher)
   if (vFade < 0.999) {
     vec2 q = mod(floor(gl_FragCoord.xy), 4.0);
     float b = mod(q.x * 2.0 + q.y * 3.0 + floor(q.x * 0.5) * 5.0 + floor(q.y * 0.5) * 7.0, 16.0) / 16.0;
     if (b >= vFade) discard;
   }
+#endif
 #ifdef TRANSPARENTE
   gl_FragColor = vec4(c.rgb * tinta, c.a);
 #else
   gl_FragColor = vec4(c.rgb * tinta, 1.0);
 #endif
+  #include <tonemapping_fragment>
   #include <colorspace_fragment>
   #include <fog_fragment>
 }`;
@@ -64,7 +81,8 @@ void main() {
 /**
  * @param {THREE.Texture} map
  * @param {number} max instancias
- * @param {{ cilindrico?: boolean, nevoa?: boolean, corte?: number, transparente?: boolean, aditivo?: boolean }} [o]
+ * @param {{ cilindrico?: boolean, nevoa?: boolean, corte?: number, transparente?: boolean, aditivo?: boolean,
+ *   centrado?: boolean }} [o] centrado: a posicao e o meio do sprite (gira em volta dele), nao o pe
  */
 export function criarBillboards(map, max, o = {}) {
   const base = new THREE.PlaneGeometry(1, 1);
@@ -91,7 +109,8 @@ export function criarBillboards(map, max, o = {}) {
     uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { map: { value: map }, tinta: { value: new THREE.Color(1, 1, 1) }, corte: { value: o.corte ?? 0.5 } }]),
     vertexShader: VERT,
     fragmentShader: FRAG,
-    defines: Object.assign(o.cilindrico ? { CILINDRICO: '' } : {}, o.transparente ? { TRANSPARENTE: '' } : {}),
+    defines: Object.assign(o.cilindrico ? { CILINDRICO: '' } : {}, o.transparente ? { TRANSPARENTE: '' } : {},
+      o.centrado ? { CENTRADO: '' } : {}),
     fog: nevoa,
     side: THREE.DoubleSide,
     transparent: !!o.transparente,

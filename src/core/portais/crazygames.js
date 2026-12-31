@@ -167,6 +167,10 @@ export function criarPortalCrazy({
     if (!s || !portal.sdkPronto) return;
     try { s.game.happytime(); } catch { /* ignora */ }
   };
+  /** o QA da Basic Launch confere o primeiro gameplayStart sozinho e mede a carga ate ele (limite 20 s): sem gesto */
+  portal.startSemGesto = true;
+  /** e nao quer gameplayStop quando so o foco sai do jogo (a plataforma cuida disso); aba escondida continua pausando */
+  portal.semPausaNoBlur = true;
   return portal;
 }
 

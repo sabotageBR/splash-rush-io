@@ -3,42 +3,90 @@
 // jogador em velocidade e a trajetoria de pouso (pontinhos) nos primeiros voos.
 //
 // 2.0.0: pool fixo em vetores (nenhum objeto criado por quadro).
+// A gota deixou de ser uma bola embacada: quatro respingos irregulares de borda nitida e miolo translucido,
+// virados e esticados no sentido em que voam, que somem ao chegar perto da parede da calha (antes a parede os cortava
+// ao meio).
 import * as THREE from 'three';
+import { criarRng } from '../core/rng.js';
+import { DS } from '../jogo/constantes.js';
 import { criarBillboards } from './billboard.js';
+
+/** lado (px) de cada celula da textura das particulas: 4 respingos em cima, brilho e ponto embaixo */
+const CEL = 128;
+
+/**
+ * Um respingo: uma gota maior e irregular, com a cauda curta e torta, e um punhado de gotas menores em volta, todas
+ * voando para cima da celula. Branco de borda nitida, miolo azulado que deixa ver um pouco do que esta atras. Desenhado
+ * uma vez no carregamento.
+ * @param {CanvasRenderingContext2D} g @param {number} x0 @param {number} q qual dos quatro
+ */
+function desenharRespingo(g, x0, q) {
+  const r = criarRng(1207 + q * 77);
+  // x, y da cabeca, raio, comprimento e desvio da cauda (fracoes da celula)
+  const gotas = [[0.5 + (r() - 0.5) * 0.1, 0.34, 0.165, 0.4, (r() - 0.5) * 0.16]];
+  for (let i = 0; i < 6; i++) {
+    const lado = i % 2 ? 1 : -1;
+    const w = 0.03 + r() * 0.045;
+    gotas.push([0.5 + lado * (0.2 + r() * 0.2), 0.16 + r() * 0.6, w, w * (1.6 + r() * 1.4), lado * r() * 0.03]);
+  }
+  const lagrimas = (/** @type {number} */ folga) => {
+    g.beginPath();
+    for (const [fx, fy, fw, fl, fd] of gotas) {
+      const w = fw * CEL - folga;
+      if (w < 2) continue;
+      const x = x0 + fx * CEL;
+      const y = fy * CEL;
+      const tx = x + fd * CEL;
+      const ty = y + fl * CEL - folga * 2.2;
+      g.moveTo(tx, ty);
+      g.bezierCurveTo(tx - w * 0.3, ty - w * 1.1, x - w * 1.08, y + w * 1.25, x - w, y);
+      g.bezierCurveTo(x - w * 0.98, y - w * 1.34, x + w * 0.9, y - w * 1.36, x + w, y);
+      g.bezierCurveTo(x + w * 1.08, y + w * 1.25, tx + w * 0.5, ty - w * 1.1, tx, ty);
+      g.closePath();
+    }
+  };
+  g.fillStyle = 'rgba(255,255,255,0.97)';
+  lagrimas(0);
+  g.fill();
+  // miolo: um pouco mais transparente e azulado, com a cabeca iluminada
+  g.save();
+  g.globalCompositeOperation = 'destination-out';
+  g.fillStyle = 'rgba(0,0,0,0.22)';
+  lagrimas(4.5);
+  g.fill();
+  g.globalCompositeOperation = 'source-atop';
+  g.fillStyle = 'rgba(140,220,247,0.55)';
+  lagrimas(4.5);
+  g.fill();
+  g.restore();
+  const [mx, my, mw] = gotas[0];
+  g.fillStyle = 'rgba(255,255,255,0.98)';
+  g.beginPath();
+  g.ellipse(x0 + (mx - mw * 0.34) * CEL, (my - mw * 0.3) * CEL, mw * CEL * 0.26, mw * CEL * 0.42, 0.5, 0, Math.PI * 2);
+  g.fill();
+}
 
 function texGota() {
   const cv = document.createElement('canvas');
-  cv.width = 256;
-  cv.height = 64;
+  cv.width = CEL * 4;
+  cv.height = CEL * 2;
   const g = /** @type {CanvasRenderingContext2D} */ (cv.getContext('2d'));
-  // 0: gota branca-azulada  1: espuma macia  2: brilho  3: ponto da trajetoria
-  let gr = g.createRadialGradient(28, 28, 2, 32, 32, 28);
-  gr.addColorStop(0, 'rgba(255,255,255,1)');
-  gr.addColorStop(0.5, 'rgba(200,245,255,0.95)');
-  gr.addColorStop(1, 'rgba(160,230,255,0)');
-  g.fillStyle = gr;
-  g.fillRect(0, 0, 64, 64);
-  gr = g.createRadialGradient(96, 32, 4, 96, 32, 30);
-  gr.addColorStop(0, 'rgba(255,255,255,0.9)');
-  gr.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = gr;
-  g.fillRect(64, 0, 64, 64);
-  g.save();
-  g.translate(160, 32);
+  for (let q = 0; q < 4; q++) desenharRespingo(g, q * CEL, q);
+  // brilho (estrela) e ponto da trajetoria
+  const cy = CEL * 1.5;
   g.fillStyle = 'rgba(255,240,150,1)';
   g.beginPath();
   for (let i = 0; i < 8; i++) {
-    const r = i % 2 ? 8 : 28;
+    const r = i % 2 ? CEL * 0.125 : CEL * 0.44;
     const a = (i / 8) * Math.PI * 2;
-    g.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    g.lineTo(CEL * 0.5 + Math.cos(a) * r, cy + Math.sin(a) * r);
   }
   g.fill();
-  g.restore();
   g.beginPath();
-  g.arc(224, 32, 18, 0, Math.PI * 2);
+  g.arc(CEL * 1.5, cy, CEL * 0.28, 0, Math.PI * 2);
   g.fillStyle = 'rgba(255,255,255,0.95)';
   g.fill();
-  g.lineWidth = 6;
+  g.lineWidth = CEL * 0.094;
   g.strokeStyle = 'rgba(18,64,90,0.6)';
   g.stroke();
   const t = new THREE.CanvasTexture(cv);
@@ -46,20 +94,21 @@ function texGota() {
   return t;
 }
 
-const CELS = [
-  { u0: 0, v0: 0, du: 0.25, dv: 1 },
-  { u0: 0.25, v0: 0, du: 0.25, dv: 1 },
-  { u0: 0.5, v0: 0, du: 0.25, dv: 1 },
-  { u0: 0.75, v0: 0, du: 0.25, dv: 1 },
-];
+const celula = (/** @type {number} */ c, /** @type {number} */ l) => ({ u0: c * 0.25, v0: l ? 0 : 0.5, du: 0.25, dv: 0.5 });
+/** 0 a 3: respingos  4: brilho  5: ponto da trajetoria */
+const CELS = [celula(0, 0), celula(1, 0), celula(2, 0), celula(3, 0), celula(0, 1), celula(1, 1)];
+const BRILHO = 4;
+const PONTO = 5;
+/** distancia (m) da parede da calha em que a gota comeca a sumir */
+const PERTO = 0.4;
 
 /** @param {() => number} rnd sorteio visual (nao afeta a logica) */
 export function criarEfeitos(rnd) {
   const MAX = 720;
   const tex = texGota();
-  const bb = criarBillboards(tex, MAX, { transparente: true, corte: 0.02 });
+  const bb = criarBillboards(tex, MAX, { transparente: true, corte: 0.02, centrado: true });
   bb.malha.renderOrder = 6;
-  const brilho = criarBillboards(tex, 120, { transparente: true, corte: 0.02, aditivo: true });
+  const brilho = criarBillboards(tex, 120, { transparente: true, corte: 0.02, aditivo: true, centrado: true });
   brilho.malha.renderOrder = 7;
   const trilha = criarBillboards(tex, 64, { transparente: true, corte: 0.02, nevoa: false });
   trilha.malha.renderOrder = 8;
@@ -116,7 +165,7 @@ export function criarEfeitos(rnd) {
       const a = rnd() * Math.PI * 2;
       const h = forca * (0.3 + rnd() * 0.7);
       nova(x, y, z, Math.cos(a) * h * 0.6, forca * (0.6 + rnd() * 0.8), Math.sin(a) * h * 0.6,
-        0.7 + rnd() * 0.6, 0.35 + rnd() * 0.6, rnd() < 0.7 ? 0 : 1, ch);
+        0.7 + rnd() * 0.6, 0.35 + rnd() * 0.6, (rnd() * 4) | 0, ch);
     }
   }
   /**
@@ -127,14 +176,14 @@ export function criarEfeitos(rnd) {
     for (let i = 0; i < qtd; i++) {
       const a = (i / qtd) * Math.PI * 2 + rnd() * 0.3;
       const h = forca * (0.6 + rnd() * 0.5);
-      nova(x, y + 0.2, z, Math.cos(a) * h, forca * (0.15 + rnd() * 0.25), Math.sin(a) * h, 0.6 + rnd() * 0.4, 0.6 + rnd() * 0.7, rnd() < 0.5 ? 0 : 1, y - 0.5);
+      nova(x, y + 0.2, z, Math.cos(a) * h, forca * (0.15 + rnd() * 0.25), Math.sin(a) * h, 0.6 + rnd() * 0.4, 0.6 + rnd() * 0.7, (rnd() * 4) | 0, y - 0.5);
     }
   }
   /** @param {number} x @param {number} y @param {number} z @param {number} qtd */
   function brilhos(x, y, z, qtd) {
     for (let i = 0; i < qtd; i++) {
       const a = rnd() * Math.PI * 2;
-      nova(x, y, z, Math.cos(a) * 3, 2 + rnd() * 3, Math.sin(a) * 3, 0.5, 0.5, 2, -99);
+      nova(x, y, z, Math.cos(a) * 3, 2 + rnd() * 3, Math.sin(a) * 3, 0.5, 0.5, BRILHO, -99);
     }
   }
   /**
@@ -148,7 +197,7 @@ export function criarEfeitos(rnd) {
     for (const lado of [-1, 1]) {
       const l = 3 + rnd() * 3;
       nova(x + rx * lado * 0.9, y + 0.15, z + rz * lado * 0.9,
-        rx * lado * l + hx * v * 0.4, 2.5 + rnd() * 2.5, rz * lado * l + hz * v * 0.4, 0.5, 0.3 + rnd() * 0.3, 0, y - 1);
+        rx * lado * l + hx * v * 0.4, 2.5 + rnd() * 2.5, rz * lado * l + hz * v * 0.4, 0.5, 0.3 + rnd() * 0.3, (rnd() * 4) | 0, y - 1);
     }
   }
   /** @param {number} x @param {number} z @param {number} [y] */
@@ -169,7 +218,7 @@ export function criarEfeitos(rnd) {
     trilha.limpar();
     for (let i = 0; i < qtd; i++) {
       const s = 0.42 + 0.08 * Math.sin(t * 8 - i * 0.6);
-      trilha.por(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2], s, s, CELS[3]);
+      trilha.por(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2], s, s, CELS[PONTO]);
     }
     trilha.fechar();
     if (pouso) {
@@ -185,8 +234,36 @@ export function criarEfeitos(rnd) {
     alvo.visible = false;
   }
 
-  /** @param {number} dt */
-  function atualizar(dt) {
+  /**
+   * Folga (m) ate a parede da calha: positiva dentro do tubo. Longe do trecho do jogador ou fora da calha, sem parede.
+   * @param {import('../jogo/pista.js').Pista} p @param {number} i0 amostra do jogador
+   * @param {number} x @param {number} y @param {number} z
+   */
+  function folga(p, i0, x, y, z) {
+    let i = i0;
+    // dois passos pela reta local bastam no trecho perto do jogador, mesmo em curva
+    for (let v = 0; v < 2; v++) {
+      const ao = (x - p.x[i]) * p.hx[i] + (z - p.z[i]) * p.hz[i];
+      i = Math.max(0, Math.min(p.n - 1, i + Math.max(-12, Math.min(12, Math.round(ao / DS)))));
+    }
+    const dx = x - p.x[i];
+    const dz = z - p.z[i];
+    if (Math.abs(dx * p.hx[i] + dz * p.hz[i]) > DS * 1.5) return 9;
+    const R = p.raio[i];
+    const lat = -dx * p.hz[i] + dz * p.hx[i];
+    const alt = y - p.y[i] - R;
+    // acima da borda, ou fora da largura da calha, nao ha parede
+    if (alt > -R * 0.24 || Math.abs(lat) > R + 0.5 || alt < -R - 2) return 9;
+    return R - Math.hypot(lat, alt);
+  }
+
+  /**
+   * @param {number} dt @param {THREE.PerspectiveCamera} camera ja no lugar deste quadro
+   * @param {import('../jogo/pista.js').Pista} pista @param {number} sJog s desenhado do jogador
+   */
+  function atualizar(dt, camera, pista, sJog) {
+    const e = camera.matrixWorld.elements;
+    const i0 = Math.max(0, Math.min(pista.n - 1, Math.round(sJog / DS)));
     bb.limpar();
     brilho.limpar();
     let i = 0;
@@ -206,8 +283,18 @@ export function criarEfeitos(rnd) {
       pz[i] += vz[i] * dt;
       const k = 1 - vida[i] / maxV[i];
       const s = tam[i] * (0.6 + 0.6 * k);
-      if (cel[i] === 2) brilho.por(px[i], py[i], pz[i], s, s, CELS[2], vida[i] * 6);
-      else bb.por(px[i], py[i], pz[i], s, s, CELS[cel[i]]);
+      if (cel[i] === BRILHO) brilho.por(px[i], py[i], pz[i], s, s, CELS[BRILHO], vida[i] * 6);
+      else {
+        // vira a ponta da gota para onde ela voa na tela e estica com a velocidade
+        const vh = vx[i] * e[0] + vy[i] * e[1] + vz[i] * e[2];
+        const vv = vx[i] * e[4] + vy[i] * e[5] + vz[i] * e[6];
+        const vt = Math.hypot(vh, vv);
+        const est = Math.min(0.9, vt * 0.07);
+        // some perto da parede (ou do chao, fora da calha) e no fim da vida
+        const f = Math.min(folga(pista, i0, px[i], py[i], pz[i]), py[i] - chao[i]) / PERTO;
+        const fade = Math.min(1, f, k * 4);
+        if (fade > 0.03) bb.por(px[i], py[i], pz[i], s * (1 - est * 0.25), s * (1 + est), CELS[cel[i]], vt > 0.4 ? Math.atan2(-vh, vv) : 0, 0, 1, fade);
+      }
       i++;
     }
     bb.fechar();

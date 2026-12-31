@@ -9,13 +9,23 @@
 // ligado a velocidade dele mais um fluxo proprio), com uma camada de espuma esticada que escorre junto.
 // 3.1.0: rampa final com setas amarelas subindo, o portal de chegada no labio e a piscina comprida do pouso
 // (estadio na direcao do salto, com borda branca e ilha de areia em volta).
+// Os shaders da agua e do plastico molhado moram em agua.js; a calha, a agua e as rampas recebem a sombra
+// projetada (sombras.js) de porticos, postes, aneis de tunel, toldo e portal quando o motor esta no nivel de efeitos 2.
 import * as THREE from 'three';
 import { DS, ALFA_MAX } from '../jogo/constantes.js';
 import { T, RAMPA_FINAL } from '../jogo/pista.js';
 import { MANOBRA } from '../jogo/manobras.js';
 import { texturaRepetida, emCinza } from './arte.js';
+import { AGUA_ANG, VOLTA_RUIDO, criarRaso, definirFluxo, materialFaixa, materialLagoa, molharCasca } from './agua.js';
+import { ligarCor } from './cor.js';
 
 const NA = 12;
+/** em quantos trechos sao cortadas a casca e a agua, e as pecas miudas (postes, luzes, aneis): cada trecho a mais e um
+ * desenho a mais, por isso so as malhas pesadas sao cortadas */
+const TRECHOS = 2;
+const TRECHOS_MIUDOS = 5;
+/** m da camera a partir dos quais postes, luzes e aneis de suporte (menos de 1 pixel) nao se desenham */
+const LONGE = 280;
 /** fluxo proprio da agua da calha, acima da velocidade do jogador (m/s) */
 const FLUXO = 7;
 /** labio da borda: (para fora, para cima) a partir da borda, m */
@@ -117,38 +127,6 @@ function texCalha(tema) {
   });
 }
 
-const VERT_AGUA = /* glsl */ `
-#include <fog_pars_vertex>
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-  gl_Position = projectionMatrix * mvPosition;
-  #include <fog_vertex>
-}`;
-const FRAG_AGUA = /* glsl */ `
-uniform sampler2D mapa;
-uniform vec3 cor;
-uniform vec2 off1;
-uniform vec2 off2;
-uniform float opac;
-varying vec2 vUv;
-#include <fog_pars_fragment>
-void main() {
-  vec3 a = texture2D(mapa, vUv + off1).rgb;
-  // espuma: a mesma textura esticada ao longo (rastro) e correndo mais rapido
-  vec3 b = texture2D(mapa, vec2(vUv.x * 0.8 + 0.31, vUv.y * 0.35) + off2).rgb;
-  vec3 c = cor * a;
-  float espuma = smoothstep(0.62, 0.9, (b.r + b.g + b.b) / 3.0);
-  c = mix(c, vec3(1.0), espuma * 0.6);
-  // reflexo nas beiradas da faixa
-  float beira = smoothstep(0.3, 0.5, abs(vUv.x - 0.5));
-  c += vec3(0.16) * beira;
-  gl_FragColor = vec4(c, opac);
-  #include <colorspace_fragment>
-  #include <fog_fragment>
-}`;
-
 function texRampa() {
   return texCanvas(64, 64, (g) => {
     for (let i = 0; i < 4; i++) {
@@ -215,6 +193,13 @@ function sup(p, i, a, d = 0) {
   return new THREE.Vector3(p.x[i] - p.hz[i] * lat, p.y[i] + p.raio[i] - R * Math.cos(a), p.z[i] + p.hx[i] * lat);
 }
 
+/** Amostras da pista com pilar (a cada 18 m, fora dos trechos rentes a agua). @param {import('../jogo/pista.js').Pista} p */
+export function pilares(p) {
+  const ids = [];
+  for (let i = p.iLargada + 4; i < p.n - 6; i += 9) if (p.y[i] >= 2.2) ids.push(i);
+  return ids;
+}
+
 /**
  * @param {import('../jogo/pista.js').Pista} pista
  * @param {import('./temas.js').Tema} tema
@@ -231,13 +216,63 @@ export function criarTobogan(pista, tema, arte, motor) {
     descartar.push(() => x.dispose());
     return x;
   };
+  /** @type {THREE.InstancedMesh[]} */
+  const miudos = [];
+  // A pista vai em trechos (as mesmas malhas, cortadas ao longo da descida): o three.js pula sozinho os que estao fora
+  // da camera. Inteira, cada quadro calculava todos os vertices do tobogan, ate os que ficaram para tras.
+  /**
+   * Instancias em ordem de descida (as miudas em trechos).
+   * @param {THREE.BufferGeometry} g @param {THREE.Material} m @param {THREE.Matrix4[]} lista @param {boolean} [sombra]
+   * @param {boolean} [miudo] peca pequena e repetida: some ao longe
+   */
+  const instancias = (g, m, lista, sombra = false, miudo = false) => {
+    const qt = Math.min(miudo ? TRECHOS_MIUDOS : 1, lista.length);
+    for (let k = 0; k < qt; k++) {
+      const parte = lista.slice(Math.floor((lista.length * k) / qt), Math.floor((lista.length * (k + 1)) / qt));
+      const inst = guardar(new THREE.InstancedMesh(g, m, parte.length));
+      parte.forEach((m4, q) => inst.setMatrixAt(q, m4));
+      inst.castShadow = sombra;
+      if (miudo) {
+        inst.computeBoundingSphere();
+        miudos.push(inst);
+      }
+      grupo.add(inst);
+    }
+  };
+  /**
+   * Malha de n fatias (vf vertices por fatia, indices em ordem de fatia), em trechos que dividem os mesmos vertices.
+   * @param {THREE.BufferGeometry} g @param {THREE.Material} m @param {number} vf @param {number[]} indices @param {number} ordem
+   */
+  const emTrechos = (g, m, vf, indices, ordem) => {
+    const porFatia = indices.length / (n - 1);
+    const posG = g.getAttribute('position');
+    const caixa = new THREE.Box3();
+    const v = new THREE.Vector3();
+    for (let k = 0; k < TRECHOS; k++) {
+      const i0 = Math.floor(((n - 1) * k) / TRECHOS);
+      const i1 = Math.floor(((n - 1) * (k + 1)) / TRECHOS);
+      const gt = guardar(new THREE.BufferGeometry());
+      for (const nome of Object.keys(g.attributes)) gt.setAttribute(nome, g.getAttribute(nome));
+      gt.setIndex(indices.slice(i0 * porFatia, i1 * porFatia));
+      caixa.makeEmpty();
+      for (let j = i0 * vf; j < (i1 + 1) * vf; j++) caixa.expandByPoint(v.fromBufferAttribute(posG, j));
+      gt.boundingSphere = caixa.getBoundingSphere(new THREE.Sphere());
+      const malha = new THREE.Mesh(gt, m);
+      malha.receiveShadow = true;
+      malha.renderOrder = ordem;
+      grupo.add(malha);
+    }
+  };
 
   // ------------------------------------------------------------------ casca
   const nv = NA + 1 + 4;
   const pos = new Float32Array(n * nv * 3);
   const uvC = new Float32Array(n * nv * 2);
+  /** sentido da descida em cada ponto (o brilho molhado estica nele) */
+  const tanC = new Float32Array(n * nv * 3);
   for (let i = 0; i < n; i++) {
     const R = p.raio[i];
+    const nt = Math.hypot(1, p.inc[i]);
     const rx = -p.hz[i];
     const rz = p.hx[i];
     for (let j = 0; j < nv; j++) {
@@ -259,6 +294,9 @@ export function criarTobogan(pista, tema, arte, motor) {
       pos[o + 2] = p.z[i] + rz * lat;
       uvC[(i * nv + j) * 2] = j / (nv - 1);
       uvC[(i * nv + j) * 2 + 1] = (i * DS) / 8;
+      tanC[o] = p.hx[i] / nt;
+      tanC[o + 1] = p.inc[i] / nt;
+      tanC[o + 2] = p.hz[i] / nt;
     }
   }
   const idx = [];
@@ -274,23 +312,36 @@ export function criarTobogan(pista, tema, arte, motor) {
   const gCasca = guardar(new THREE.BufferGeometry());
   gCasca.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   gCasca.setAttribute('uv', new THREE.BufferAttribute(uvC, 2));
+  gCasca.setAttribute('tang', new THREE.BufferAttribute(tanC, 3));
   gCasca.setIndex(idx);
   gCasca.computeVertexNormals();
   const texC = guardar(texCalha(tema));
   texC.wrapT = THREE.RepeatWrapping;
-  texC.anisotropy = 8;
+  texC.anisotropy = motor.leve ? 4 : 8;
   const mCasca = guardar(new THREE.MeshToonMaterial({ map: texC, gradientMap: motor.degraus, side: THREE.DoubleSide }));
-  grupo.add(new THREE.Mesh(gCasca, mCasca));
+  molharCasca(mCasca, tema, motor.leve, ligarCor);
+  emTrechos(gCasca, mCasca, nv, idx, 0);
 
   // ------------------------------------------------------------------ agua que corre
-  const nw = 7;
-  const aw = 0.66;
+  const nw = 9;
+  const aw = AGUA_ANG;
   const posA = new Float32Array(n * nw * 3);
   const uvA = new Float32Array(n * nw * 2);
+  const norA = new Float32Array(n * nw * 3);
+  const tanA = new Float32Array(n * nw * 3);
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < nw; j++) {
-      const v = sup(p, i, -aw + (2 * aw * j) / (nw - 1), 0.08);
+      const a = -aw + (2 * aw * j) / (nw - 1);
+      const v = sup(p, i, a, 0.08);
       const o = (i * nw + j) * 3;
+      // normal para o eixo do tubo e sentido da descida
+      norA[o] = p.hz[i] * Math.sin(a);
+      norA[o + 1] = Math.cos(a);
+      norA[o + 2] = -p.hx[i] * Math.sin(a);
+      const nt = Math.hypot(1, p.inc[i]);
+      tanA[o] = p.hx[i] / nt;
+      tanA[o + 1] = p.inc[i] / nt;
+      tanA[o + 2] = p.hz[i] / nt;
       posA[o] = v.x;
       posA[o + 1] = v.y;
       posA[o + 2] = v.z;
@@ -308,22 +359,13 @@ export function criarTobogan(pista, tema, arte, motor) {
   const gAgua = guardar(new THREE.BufferGeometry());
   gAgua.setAttribute('position', new THREE.BufferAttribute(posA, 3));
   gAgua.setAttribute('uv', new THREE.BufferAttribute(uvA, 2));
-  gAgua.setIndex(idxA);
+  gAgua.setAttribute('normal', new THREE.BufferAttribute(norA, 3));
+  gAgua.setAttribute('tang', new THREE.BufferAttribute(tanA, 3));
   const texCorr = guardar(texturaRepetida(tema.cinzaCorrenteza ? emCinza(arte.tex.correnteza) : arte.tex.correnteza, '#9feaf7'));
-  texCorr.anisotropy = 8;
-  const uAgua = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
-    mapa: { value: null }, cor: { value: new THREE.Color(tema.correnteza) }, off1: { value: new THREE.Vector2() },
-    off2: { value: new THREE.Vector2() }, opac: { value: 0.9 },
-  }]);
-  uAgua.mapa.value = texCorr;
-  const mAgua = guardar(new THREE.ShaderMaterial({
-    uniforms: uAgua, vertexShader: VERT_AGUA, fragmentShader: FRAG_AGUA, fog: true,
-    transparent: true, depthWrite: false, side: THREE.DoubleSide,
-    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
-  }));
-  const malhaAgua = new THREE.Mesh(gAgua, mAgua);
-  malhaAgua.renderOrder = 1;
-  grupo.add(malhaAgua);
+  texCorr.anisotropy = motor.leve ? 4 : 8;
+  const mAgua = guardar(materialFaixa(texCorr, tema, motor.leve));
+  const uAgua = mAgua.uniforms;
+  emTrechos(gAgua, mAgua, nw, idxA, 1);
 
   // ------------------------------------------------------------------ tuneis
   const posT = [];
@@ -366,28 +408,19 @@ export function criarTobogan(pista, tema, arte, motor) {
     grupo.add(malha);
     const gAnel = guardar(new THREE.TorusGeometry(p.raio[0] + 0.12, 0.16, 6, 20));
     const mAnel = guardar(new THREE.MeshToonMaterial({ color: tema.borda, gradientMap: motor.degraus }));
-    const inst = new THREE.InstancedMesh(gAnel, mAnel, aneis.length);
-    aneis.forEach((m2, k) => inst.setMatrixAt(k, m2));
-    grupo.add(inst);
+    instancias(gAnel, mAnel, aneis, true);
   }
 
   // ------------------------------------------------------------------ pilares
-  const pilares = [];
-  for (let i = p.iLargada + 4; i < n - 6; i += 9) {
-    if (p.y[i] < 2.2) continue;
-    pilares.push(i);
-  }
+  const idsPilar = pilares(p);
   const gPilar = guardar(new THREE.CylinderGeometry(0.34, 0.5, 1, 8));
   const mPilar = guardar(new THREE.MeshToonMaterial({ color: tema.pilar, gradientMap: motor.degraus }));
-  const instP = new THREE.InstancedMesh(gPilar, mPilar, pilares.length);
-  pilares.forEach((i, k) => {
+  instancias(gPilar, mPilar, idsPilar.map((i) => {
     const topo = p.y[i] - 0.05;
     const base0 = -2;
-    const m = new THREE.Matrix4().compose(new THREE.Vector3(p.x[i], (topo + base0) / 2, p.z[i]), new THREE.Quaternion(),
+    return new THREE.Matrix4().compose(new THREE.Vector3(p.x[i], (topo + base0) / 2, p.z[i]), new THREE.Quaternion(),
       new THREE.Vector3(1, topo - base0, 1));
-    instP.setMatrixAt(k, m);
-  });
-  grupo.add(instP);
+  }));
 
   // ------------------------------------------------------------------ aneis de suporte, postes e porticos
   // referencias perto da camera: o olho mede a velocidade por eles
@@ -411,12 +444,7 @@ export function criarTobogan(pista, tema, arte, motor) {
     const idsAnel = [];
     for (let i = p.iLargada + 2; i < n - 2; i += 3) if (!(p.tipo[i] & T.TUNEL)) idsAnel.push(i);
     const mSup = guardar(new THREE.MeshToonMaterial({ color: tema.pilar, gradientMap: motor.degraus }));
-    const instA = new THREE.InstancedMesh(gAnelS, mSup, idsAnel.length);
-    idsAnel.forEach((i, q) => {
-      base(i).setPosition(p.x[i], p.y[i] + p.raio[i], p.z[i]);
-      instA.setMatrixAt(q, m);
-    });
-    grupo.add(instA);
+    instancias(gAnelS, mSup, idsAnel.map((i) => base(i).setPosition(p.x[i], p.y[i] + p.raio[i], p.z[i]).clone()), false, true);
     // postes com luz na borda, alternando os lados, a cada 12 m
     const topoBorda = R0 * (1 - Math.cos(ALFA_MAX)) + 0.17;
     const latBorda = R0 * Math.sin(ALFA_MAX) + 0.3;
@@ -424,17 +452,15 @@ export function criarTobogan(pista, tema, arte, motor) {
     for (let i = p.iLargada + 3, q = 0; i < n - 4; i += 6, q++) if (!(p.tipo[i] & (T.TUNEL | T.ATALHO))) idsPoste.push([i, q % 2 ? 1 : -1]);
     const gPoste = guardar(new THREE.CylinderGeometry(0.07, 0.1, 2.6, 5));
     gPoste.translate(0, 1.3, 0);
-    const gLuz = guardar(new THREE.SphereGeometry(0.26, 8, 6));
+    const gLuz = guardar(new THREE.SphereGeometry(0.26, 8, 5));
     gLuz.translate(0, 2.75, 0);
-    const instP2 = new THREE.InstancedMesh(gPoste, mSup, idsPoste.length);
-    const instL = new THREE.InstancedMesh(gLuz, guardar(new THREE.MeshBasicMaterial({ color: '#fff6c8' })), idsPoste.length);
-    idsPoste.forEach(([i, lado], q) => {
+    const mPostes = idsPoste.map(([i, lado]) => {
       const lat = lado * latBorda;
-      m.makeRotationY(Math.atan2(p.hx[i], p.hz[i])).setPosition(p.x[i] - p.hz[i] * lat, p.y[i] + topoBorda, p.z[i] + p.hx[i] * lat);
-      instP2.setMatrixAt(q, m);
-      instL.setMatrixAt(q, m);
+      return new THREE.Matrix4().makeRotationY(Math.atan2(p.hx[i], p.hz[i]))
+        .setPosition(p.x[i] - p.hz[i] * lat, p.y[i] + topoBorda, p.z[i] + p.hx[i] * lat);
     });
-    grupo.add(instP2, instL);
+    instancias(gPoste, mSup, mPostes, true);
+    instancias(gLuz, guardar(new THREE.MeshBasicMaterial({ color: '#fff6c8' })), mPostes, true);
     // porticos por cima a cada ~60 m (dois postes e uma barra listrada)
     const idsPort = [];
     for (let i = p.iLargada + 20; i < n - 30; i += 30) if (!(p.tipo[i] & (T.TUNEL | T.ATALHO | T.RAMPA))) idsPort.push(i);
@@ -460,6 +486,8 @@ export function criarTobogan(pista, tema, arte, motor) {
       m.makeRotationY(rot).setPosition(p.x[i], p.y[i] + topoBorda + altP - 0.35, p.z[i]);
       instB.setMatrixAt(q, m);
     });
+    instPp.castShadow = true;
+    instB.castShadow = true;
     grupo.add(instPp, instB);
   }
 
@@ -536,7 +564,9 @@ export function criarTobogan(pista, tema, arte, motor) {
     g.setAttribute('uv', new THREE.Float32BufferAttribute(uvR, 2));
     g.computeVertexNormals();
     const m = guardar(new THREE.MeshToonMaterial({ map: guardar(texRampa()), gradientMap: motor.degraus, side: THREE.DoubleSide }));
-    grupo.add(new THREE.Mesh(g, m));
+    const rampas = new THREE.Mesh(g, m);
+    rampas.receiveShadow = true;
+    grupo.add(rampas);
   }
 
   // ------------------------------------------------------------------ torre de largada
@@ -571,6 +601,7 @@ export function criarTobogan(pista, tema, arte, motor) {
     gToldo.setAttribute('color', new THREE.Float32BufferAttribute(corT, 3));
     const toldo = new THREE.Mesh(gToldo, guardar(new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: motor.degraus, side: THREE.DoubleSide })));
     toldo.position.set(0, yTopo + 10.5, -p.iLargada * DS * 0.25);
+    toldo.castShadow = true;
     torre.add(toldo);
     const gPoste = guardar(new THREE.CylinderGeometry(0.18, 0.18, 9.4, 6));
     for (const [px, pz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
@@ -601,11 +632,14 @@ export function criarTobogan(pista, tema, arte, motor) {
     const ilha = new THREE.Mesh(guardar(deitar(new THREE.ExtrudeGeometry(estadio(meioL + 9, PI.meia + 9, PI.meia + 8), { depth: 1.6, bevelEnabled: false, curveSegments: 16 }), -1.3)),
       guardar(new THREE.MeshToonMaterial({ map: areia, color: tema.areia, gradientMap: motor.degraus })));
     grupo.add(ilha);
-    const texP = guardar(texturaRepetida(tema.cinza ? emCinza(arte.tex.agua) : arte.tex.agua, '#7fe3f0'));
-    texP.repeat.set(1 / 16, 1 / 16);
+    const texP = guardar(texturaRepetida(arte.tex.agua, '#7fe3f0'));
     const agua = new THREE.Mesh(guardar(deitar(new THREE.ShapeGeometry(estadio(meioL, PI.meia, PI.meia - 1), 24), MANOBRA.agua)),
-      guardar(new THREE.MeshBasicMaterial({ map: texP, color: tema.piscina })));
+      guardar(materialLagoa(texP, tema, { x: centroPiscina.x, z: centroPiscina.z, hx, hz, reto: meioL - PI.meia, raio: PI.meia })));
     grupo.add(agua);
+    // raso da lagoa em volta da ilha da piscina
+    const raso = criarRaso([{ x: centroPiscina.x, z: centroPiscina.z, hx, hz, reto: meioL - PI.meia, r: PI.meia + 9, larg: 9 }], tema);
+    descartar.push(() => raso.descartar());
+    grupo.add(raso.malha);
     // faixas de raia ao longo (o olho mede a distancia do salto)
     const faixas = [];
     for (const lat of [-PI.meia * 0.5, 0, PI.meia * 0.5]) {
@@ -630,11 +664,13 @@ export function criarTobogan(pista, tema, arte, motor) {
     for (const lado of [-1, 1]) {
       const poste = new THREE.Mesh(guardar(new THREE.CylinderGeometry(0.22, 0.22, 8, 8)), mPoste);
       poste.position.set(lado * (R + 0.9), 3.6, 0);
+      poste.castShadow = true;
       portal.add(poste);
     }
     const faixa = new THREE.Mesh(guardar(new THREE.PlaneGeometry(2 * R + 2.2, 1.3)),
       guardar(new THREE.MeshBasicMaterial({ map: guardar(texXadrez()), side: THREE.DoubleSide })));
     faixa.position.y = 7.2;
+    faixa.castShadow = true;
     portal.add(faixa);
     grupo.add(portal);
   }
@@ -642,6 +678,7 @@ export function criarTobogan(pista, tema, arte, motor) {
   // a agua corre tobogan abaixo mais rapido que o jogador: UV = velocidade dele + fluxo proprio
   let acum1 = 0;
   let acum2 = 0;
+  let fluxo = 0;
   return {
     grupo,
     centroPiscina,
@@ -650,8 +687,18 @@ export function criarTobogan(pista, tema, arte, motor) {
     atualizar(dt, vJog) {
       acum1 = (acum1 + ((vJog + FLUXO) * dt) / 9) % 1;
       acum2 = (acum2 + ((vJog + FLUXO * 1.6) * dt) / (9 / 0.35)) % 1;
+      // a beira recortada, a espuma dela e os fios na parede correm junto com a agua
+      fluxo = (fluxo + (vJog + FLUXO) * dt) % VOLTA_RUIDO;
+      definirFluxo(fluxo);
       uAgua.off1.value.y = -acum1;
       uAgua.off2.value.y = -acum2;
+    },
+    /** @param {THREE.Vector3} camera */
+    esconderLonge(camera) {
+      for (const m of miudos) {
+        const e = /** @type {THREE.Sphere} */ (m.boundingSphere);
+        m.visible = e.distanceToPoint(camera) < LONGE;
+      }
     },
     descartar() {
       for (const f of descartar) f();

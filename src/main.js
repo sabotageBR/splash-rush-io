@@ -6,12 +6,14 @@
 //  3. carregar a arte com gameLoadingProgress; o laco so comeca depois do init;
 //  4. idioma do portal (Poki: vazio, vale o navegador); progresso da nuvem do portal quando existe;
 //  5. gameLoadingFinished no primeiro quadro; gameplayStart SO em jogadorAgiu() (gesto real);
-//  6. commercialBreak SO na pausa natural (entre corridas) e so depois de 4 corridas e 4 min de jogo;
+//  6. commercialBreak SO na pausa natural (entre corridas); quando, em src/jogo/anuncios.js (portal comum: depois
+//     de 4 corridas e 4 min de jogo);
 //  7. video premiado so por escolha, fora da corrida (cartao de chegada e menu), com opcao gratis igual;
 //  8. ESC, espaco ou P pausam; aba oculta pausa; o mudo do portal nao desfaz o do jogador;
-//  9. portal.intervaloSoNoClique (Y8): o intervalo so sai logo depois do clique em "Proxima corrida" (o avanco
-//     automatico do cartao nunca pede anuncio) e com 180 s de jogo desde o anterior; portal.pausaNoBlur: perder o
-//     foco abre a pausa.
+//  9. portal.intervaloSoNoClique (Y8): o intervalo so sai logo depois do clique em "Proxima corrida", a partir da
+//     1a corrida e em todo clique (a frequencia e do SDK; o piso local conta so do ultimo anuncio que APARECEU).
+//     Com intervalo a pedir, o cartao de chegada espera o clique (sem o avanco automatico, que nunca pede
+//     anuncio); portal.pausaNoBlur: perder o foco abre a pausa.
 //
 // 3.1.0 (rampa final): no voo da rampa as mesmas maos viram manobras (arrastar/deslizar: lado = giro, cima =
 // mortal, baixo = superman; setas ou WASD), com camera lenta no apice, o nome de cada manobra pipocando, um
@@ -36,16 +38,16 @@ import { passoCorrida, largar, colocacao, corridaAcabou } from './jogo/corrida.j
 import { normalizarSave, saveNovo, aplicarCorrida, somarMoedas, precoProximo, proximoItem, presenteAtivo, escolher } from './jogo/meta.js';
 import { PERSONAGENS, BOIAS } from './jogo/elenco.js';
 import { multCombo } from './jogo/manobras.js';
-
-/** Intervalo comercial so depois de tantas corridas completas e tantos segundos de jogo. */
-const CORRIDAS_ANTES_DO_INTERVALO = 4;
-const SEGUNDOS_ANTES_DO_INTERVALO = 240;
+import { intervaloDevido, oferecerDobro, CORRIDAS_ANTES_DO_INTERVALO, SEGUNDOS_ANTES_DO_INTERVALO } from './jogo/anuncios.js';
 /** Cartao de chegada: segue sozinho depois de (s). */
 const AUTO_PROXIMA = 4.5;
 /** Ajuda automatica: sem arrastar por (s) nas primeiras corridas. */
 const AJUDA_APOS = 4;
 
-const dbg = lerDepuracao(['parque', 'evento', 'qualidade']);
+const dbg = lerDepuracao(['parque', 'evento', 'qualidade', 'hud']);
+// ?hud: HUD visivel mesmo no ?filme (que liga o ?limpo sozinho). As midias da Y8 sao com a interface: a Y8 devolveu
+// prints e video sem HUD ("Do not hide the game UI").
+if (dbg.extras.hud !== undefined) dbg.limpo = false;
 const armazem = criarArmazem({ prefixo: 'splashrush.' });
 const audio = criarAudio();
 const haptico = criarHaptico();
@@ -82,6 +84,8 @@ const E = {
   largouAlguma: false,
   premiadoTransicao: false,
   autoProxima: 0,
+  /** o cartao de chegada espera o clique em "Proxima corrida" (portal que so pede intervalo no clique) */
+  seguraCartao: false,
   trocando: false,
   pausado: false,
   pausaPortal: false,
@@ -109,6 +113,10 @@ let tMoeda = -1;
 /** E.t do ultimo sino de manobra */
 let tSino = -1;
 let anunciosVistos = 0;
+/** E.tempoJogo do ultimo anuncio que APARECEU (intersticial ou premiado) */
+let ultimoAnuncio = -Infinity;
+/** portal que so aceita o intervalo logo depois de um clique num botao */
+const soNoClique = !!portal.intervaloSoNoClique;
 /** arrasto relativo como alavanca flutuante: o deslocamento desde o ponto de apoio e a forca (-1..1); passou do
  * raio, o apoio vem junto (inverter responde na hora); soltar zera (a fisica age sozinha) */
 const arrasto = { ativo: false, x0: 0, forca: 0, ultimoX: 0, y0: 0, forcaY: 0, ultimoY: 0, tBaixo: 0, xBaixo: 0, yBaixo: 0 };
@@ -135,6 +143,7 @@ function salvar() {
 const laco = criarLaco({ passo, desenhar });
 portal.onAdStart = () => {
   anunciosVistos++;
+  ultimoAnuncio = E.tempoJogo;
   audio.mudoParaAnuncio();
   laco.pausar(true);
 };
@@ -152,7 +161,14 @@ portal.onSemAnuncios = () => atualizarVideo();
 
 const congelado = () => E.pausado || E.pausaPortal || E.menu;
 
-/** Unico lugar com gameplayStart: gesto real do jogador, fora de pausa e de anuncio. */
+/**
+ * Portal que pede o gameplayStart no estado jogavel (adaptador com startSemGesto): ele sai quando a corrida fica pronta
+ * (largada ou contagem), sem esperar o toque. O QA mede o tempo de carga ate o primeiro start (limite 20 s) e reprova
+ * sem ele.
+ */
+const DIRETO = !!portal.startSemGesto;
+
+/** Unico lugar com gameplayStart: gesto real do jogador (ou a corrida pronta, se o portal pede), fora de pausa e de anuncio. */
 function jogadorAgiu() {
   if (congelado() || portal.emAnuncio || E.colecao) return;
   portal.gameplayStart();
@@ -219,6 +235,8 @@ async function novaRodada(n) {
   if (cfg.novidade && !dbg.limpo) setTimeout(() => aviso(t(cfg.novidade), 2.4, true), 300);
   tele.fase(n, 'start');
   if (mundo) mundo.prepararParque(parqueDaRodada(n + 1));
+  // na primeira carga o start sai no primeiroQuadro, depois do gameLoadingFinished
+  if (DIRETO && carregouJa) jogadorAgiu();
 }
 
 function comecarCorrida() {
@@ -290,11 +308,11 @@ function mostrarCartao(antes, novos) {
   $('cartaoEstiloN').textContent = `+${r.estilo}`;
   atualizarColecaoCartao(antes, novos);
   const dobrar = /** @type {HTMLButtonElement} */ ($('btDobrar'));
-  const oferecer = portal.temVideo && E.rodada >= 3 && E.rodada % 2 === 1 && r.ganhos >= 20 && !dbg.limpo;
+  const oferecer = portal.temVideo && !dbg.limpo && oferecerDobro({ soNoClique, rodada: E.rodada, ganhos: r.ganhos });
   dobrar.hidden = !oferecer;
   $('btDobrar').parentElement?.classList.toggle('dois', oferecer);
   $('cartao').hidden = false;
-  E.autoProxima = AUTO_PROXIMA;
+  armarAutoProxima();
   if (novos.length) {
     som('desbloqueio');
     haptico.vibrar(30);
@@ -346,8 +364,24 @@ async function proximaRodada(clique = false) {
   E.trocando = false;
 }
 
-/** s de jogo no ultimo intervalo pedido (o portal que exige clique so exibe um a cada ~3 min) */
-let ultimoIntervalo = -Infinity;
+/** Ha intervalo comercial a pedir no fim desta corrida (src/jogo/anuncios.js)? */
+function anuncioDevido() {
+  if (dbg.semAnuncio || !portal.temAnuncios) return false;
+  return intervaloDevido({ soNoClique, corridas: E.save.corridas, tempoJogo: E.tempoJogo, ultimoAnuncio });
+}
+
+/**
+ * Avanco automatico do cartao de chegada. No portal que so pede o intervalo no clique, com intervalo a pedir o
+ * cartao espera o clique em "Proxima corrida" (o avanco automatico nunca pede anuncio): o botao pulsa e o anel
+ * some. Sem intervalo a pedir, segue sozinho em AUTO_PROXIMA s, como nos outros portais.
+ */
+function armarAutoProxima() {
+  E.seguraCartao = soNoClique && !E.premiadoTransicao && anuncioDevido();
+  E.autoProxima = E.seguraCartao ? Infinity : AUTO_PROXIMA;
+  $('btProxima').classList.toggle('chama', E.seguraCartao);
+  $('autoAnel').hidden = E.seguraCartao;
+}
+
 /**
  * Pausa natural entre corridas: o unico ponto do intervalo comercial.
  * @param {boolean} clique veio de um clique em botao (exigido pela Y8)
@@ -357,10 +391,8 @@ async function intervalo(clique) {
     E.premiadoTransicao = false;
     return;
   }
-  if (dbg.semAnuncio || !portal.temAnuncios) return;
-  if (E.save.corridas < CORRIDAS_ANTES_DO_INTERVALO || E.tempoJogo < SEGUNDOS_ANTES_DO_INTERVALO) return;
-  if (portal.intervaloSoNoClique && (!clique || E.tempoJogo - ultimoIntervalo < 180)) return;
-  ultimoIntervalo = E.tempoJogo;
+  if (!anuncioDevido()) return;
+  if (soNoClique && !clique) return;
   const antes = anunciosVistos;
   await portal.commercialBreak();
   if (anunciosVistos > antes) E.intervaloSemJogo = true;
@@ -779,6 +811,7 @@ function primeiroQuadro() {
   if (carregouJa) return;
   carregouJa = true;
   portal.gameLoadingFinished();
+  if (DIRETO) jogadorAgiu();
   $('carregando').classList.add('saindo');
   setTimeout(() => $('carregando').remove(), 400);
 }
@@ -791,6 +824,8 @@ function abrirMenu() {
   laco.pausar(true);
   atualizarVideo();
   mao.esconder();
+  // a opcao so aparece onde o efeito existe (computador, no nivel mais alto de qualidade)
+  $('btBorrao').hidden = !mundo || !mundo.temBorrao;
   $('menu').hidden = false;
 }
 function fecharMenu() {
@@ -833,7 +868,7 @@ async function pedirDobro() {
     atualizarColecaoCartao(antes, novos);
     if (novos.length) som('desbloqueio');
   }
-  E.autoProxima = AUTO_PROXIMA;
+  armarAutoProxima();
 }
 
 let abaColecao = /** @type {'personagem'|'boia'} */ ('personagem');
@@ -846,7 +881,7 @@ function fecharColecao() {
   if (!E.colecao) return;
   E.colecao = false;
   $('colecao').hidden = true;
-  if (E.estado === 'cartao') E.autoProxima = AUTO_PROXIMA;
+  if (E.estado === 'cartao') armarAutoProxima();
 }
 function desenharColecao() {
   const grade = $('grade');
@@ -999,6 +1034,16 @@ $('btSom').addEventListener('click', () => {
   $('btSom').setAttribute('aria-pressed', String(!audio.mudo));
   armazem.gravar('mudo', audio.mudo);
 });
+/** Borda da tela borrada na velocidade: quem enjoa desliga (desligado, o botao fica apagado). @param {boolean} v */
+function definirBorrao(v) {
+  if (mundo) mundo.ligarBorrao(v);
+  $('btBorrao').setAttribute('aria-pressed', String(v));
+}
+$('btBorrao').addEventListener('click', () => {
+  const v = $('btBorrao').getAttribute('aria-pressed') !== 'true';
+  definirBorrao(v);
+  armazem.gravar('borrao', v);
+});
 document.addEventListener('visibilitychange', () => {
   audio.pausarAba(document.hidden);
   if (document.hidden) {
@@ -1026,9 +1071,10 @@ async function iniciar() {
   const { criarMundo } = await import('./render/mundo.js');
   prog(0.15);
   const rndVisual = criarRng(E.sementeSessao ^ 0x9e3779b9);
-  mundo = await criarMundo(tela, { filme: !!dbg.filme, fixa: !!dbg.filme || !!dbg.extras.qualidade, rnd: rndVisual });
+  const nivelFixo = /^[012]$/.test(dbg.extras.qualidade || '') ? Number(dbg.extras.qualidade) : undefined;
+  mundo = await criarMundo(tela, { filme: !!dbg.filme, fixa: !!dbg.filme || !!dbg.extras.qualidade, efeitos: nivelFixo, rnd: rndVisual });
   await mundo.carregar((f) => prog(0.15 + f * 0.8));
-  armazem.usarFonte(await portal.fonteDados(), ['save', 'mudo']);
+  armazem.usarFonte(await portal.fonteDados(), ['save', 'mudo', 'borrao']);
   definirIdioma(escolherIdioma(dbg.lang || portal.idioma || navigator.language));
   document.documentElement.lang = { pt: 'pt-BR', en: 'en', es: 'es' }[idioma()];
   aplicarTextos(document);
@@ -1036,6 +1082,8 @@ async function iniciar() {
   botaoPremiado(/** @type {HTMLButtonElement} */ ($('btDobrar')), t('dobrar'));
   audio.definirMudo(armazem.ler('mudo', false) === true);
   $('btSom').setAttribute('aria-pressed', String(!audio.mudo));
+  // sem escolha salva, vale o "reduzir movimento" do sistema
+  definirBorrao(armazem.ler('borrao', !window.matchMedia('(prefers-reduced-motion: reduce)').matches) === true);
   carregarProgresso();
   atualizarVideo();
   await novaRodada(E.rodada);
@@ -1115,11 +1163,14 @@ if (dbg.ganchos) {
       salvar();
     },
     abrirColecao() { abrirColecao(); },
-    /** um quadro de video sem relogio real (?filme): avanca 1/fps e devolve o JPEG */
-    quadro(fps = 30) {
+    /**
+     * um quadro de video sem relogio real (?filme): avanca 1/fps e devolve o JPEG do canvas (imagem = false: so
+     * avanca e desenha; quem grava a pagina inteira, com o HUD, tira o print pelo navegador)
+     */
+    quadro(fps = 30, imagem = true) {
       passo(1 / fps);
       desenhar(1 / fps);
-      return tela.toDataURL('image/jpeg', 0.9);
+      return imagem ? tela.toDataURL('image/jpeg', 0.9) : '';
     },
   };
 }

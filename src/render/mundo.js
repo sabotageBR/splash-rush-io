@@ -11,16 +11,20 @@ import { criarEfeitos } from './efeitos.js';
 import { criarCamera } from './camera.js';
 import { criarLinhas } from './linhas.js';
 import { TEMAS, POR_DO_SOL } from './temas.js';
+import { definirCor, seguirCor } from './cor.js';
 import { buscarPouso } from '../jogo/pista.js';
 import { FISICA, NIVEL_AGUA } from '../jogo/constantes.js';
 import { MANOBRA } from '../jogo/manobras.js';
 
+/** fracao da velocidade maxima da rodada em que a borda da tela comeca a borrar */
+const BORRA_EM = 0.85;
+
 /**
  * @param {HTMLCanvasElement} canvas
- * @param {{ filme?: boolean, fixa?: boolean, rnd: () => number }} o
+ * @param {{ filme?: boolean, fixa?: boolean, efeitos?: number, rnd: () => number }} o
  */
 export async function criarMundo(canvas, o) {
-  const motor = criarMotor(canvas, { filme: o.filme, fixa: o.fixa });
+  const motor = criarMotor(canvas, { filme: o.filme, fixa: o.fixa, efeitos: o.efeitos });
   const cam = criarCamera(motor.camera);
   const efeitos = criarEfeitos(o.rnd);
   motor.cena.add(efeitos.grupo);
@@ -28,6 +32,8 @@ export async function criarMundo(canvas, o) {
   motor.cena.add(motor.camera);
   const linhas = criarLinhas(motor.camera, o.rnd);
   let vmaxRodada = 28;
+  /** o jogador deixou o borrao de velocidade ligado (menu de pausa) */
+  let querBorrao = true;
   /** @type {import('./arte.js').Arte | null} */
   let arte = null;
   /** @type {import('./tobogan.js').Tobogan | null} */
@@ -110,6 +116,16 @@ export async function criarMundo(canvas, o) {
     async montar(pista, parque, evento, semente) {
       if (!arte) throw new Error('arte nao carregada');
       await garantirParque(arte, parque);
+      const tema = Object.assign({}, TEMAS[parque] || TEMAS.tropical, evento === 'por-do-sol' ? POR_DO_SOL : {});
+      // a rodada nova e montada escondida e com os shaders ja compilados; a anterior continua na tela ate la (e so
+      // depois sai: os shaders iguais sao reaproveitados)
+      const tobNovo = criarTobogan(pista, tema, arte, motor);
+      const cenNovo = criarCenario(pista, parque, tema, arte, motor, semente);
+      tobNovo.grupo.visible = false;
+      cenNovo.grupo.visible = false;
+      motor.cena.add(cenNovo.grupo, tobNovo.grupo);
+      seguirCor(motor.cena);
+      await motor.compilar();
       if (tob) {
         motor.cena.remove(tob.grupo);
         tob.descartar();
@@ -118,16 +134,18 @@ export async function criarMundo(canvas, o) {
         motor.cena.remove(cen.grupo);
         cen.descartar();
       }
-      const tema = Object.assign({}, TEMAS[parque] || TEMAS.tropical, evento === 'por-do-sol' ? POR_DO_SOL : {});
-      tob = criarTobogan(pista, tema, arte, motor);
-      cen = criarCenario(pista, parque, tema, arte, motor, semente);
-      motor.cena.add(cen.grupo, tob.grupo);
+      tob = tobNovo;
+      cen = cenNovo;
+      tob.grupo.visible = true;
+      cen.grupo.visible = true;
       /** @type {THREE.Fog} */ (motor.cena.fog).color.set(tema.nevoa);
       motor.renderer.setClearColor(tema.nevoa);
       motor.hemi.color.set('#e8f8ff');
       motor.hemi.groundColor.set(tema.chao);
       motor.sol.color.set(tema.luz);
       motor.sol.intensity = evento === 'por-do-sol' ? 1.6 : 2.1;
+      definirCor(tema.cor);
+      if (corr) corr.tingir(tema.bichos);
       efeitos.limpar();
       cam.reiniciar();
       if (corr) corr.reiniciar();
@@ -145,8 +163,9 @@ export async function criarMundo(canvas, o) {
       if (!tob || !cen || !corr) return;
       t += dt;
       tob.atualizar(dt, jog.estado === 'calha' ? jog.v : jog.estado === 'ar' ? Math.hypot(jog.vx, jog.vz) : 0);
-      corr.atualizar(c, motor.camera, t, jog, alfa, dt);
-      const pj = corr.pos[jog.id];
+      // 3.1.1: a camera segue o jogador e SO DEPOIS os corredores sao desenhados, com a camera deste quadro (antes
+      // usavam a do quadro anterior: em alta velocidade, ~1 m de erro em quem esta colado na lente)
+      const pj = corr.prever(jog, alfa, t);
       // borrifo da boia do jogador em velocidade (mais forte subindo a parede)
       if (jog.estado === 'calha' && jog.v > 14 && dt > 0) {
         tBorrifo -= dt;
@@ -157,16 +176,22 @@ export async function criarMundo(canvas, o) {
       }
       if (trajetoria && jog.estado === 'ar' && !jog.final) preverVoo(c, jog);
       else efeitos.semTrajetoria();
-      efeitos.atualizar(dt);
       // linhas de vento: desde ~55% do vmax, cheias acima dele, no voo e no turbo
       const correndo = c.iniciada && (jog.estado === 'calha' || jog.estado === 'ar');
       const forcaVel = !correndo ? 0 : jog.final ? 0.3 : jog.estado === 'ar' || jog.turbo > 0 ? 1
         : Math.max(0, Math.min(1, (jog.v - 0.55 * vmaxRodada) / (0.5 * vmaxRodada)));
-      linhas.atualizar(dt, forcaVel, jog.v);
+      // borda da tela borrada (nivel de efeitos 2): so perto da maxima, no turbo e no voo; as linhas caem pela metade
+      const alvoBorrao = motor.efeitos < 2 || !querBorrao || !correndo || jog.final ? 0 : jog.turbo > 0 ? 1 : jog.estado === 'ar' ? 0.5
+        : 0.75 * Math.max(0, Math.min(1, (jog.v / vmaxRodada - BORRA_EM) / 0.4));
+      motor.borrao.seguir(dt, alvoBorrao);
+      linhas.atualizar(dt, forcaVel, jog.v, 1 - 0.5 * motor.borrao.forca);
       cam.atualizar(c, jog, pj, corr.sDesenho[jog.id], tob, dt, motor.camera.aspect < 1 ? Math.min(84, 62 / Math.max(0.55, motor.camera.aspect) ** 0.55) : 62);
       motor.camera.updateMatrixWorld();
+      efeitos.atualizar(dt, motor.camera, c.pista, corr.sDesenho[jog.id]);
+      corr.atualizar(c, motor.camera, t, jog, alfa, dt, motor.efeitos === 2);
       cen.atualizar(dt, motor.camera.position);
-      motor.seguirLuz(pj);
+      tob.esconderLonge(motor.camera.position);
+      motor.seguirLuz(pj, jog.hx, jog.hz);
     },
     renderizar() {
       motor.renderizar();
@@ -246,6 +271,12 @@ export async function criarMundo(canvas, o) {
       return { x: (v.x * 0.5 + 0.5) * motor.largura, y: (-v.y * 0.5 + 0.5) * motor.altura };
     },
     get arte() { return arte; },
+    /** Borda da tela borrada na velocidade (opcao do menu para quem enjoa). @param {boolean} v */
+    ligarBorrao(v) { querBorrao = v; },
+    /** o aparelho mostra o borrao agora? (senao o menu nem oferece a opcao) */
+    get temBorrao() { return motor.efeitos === 2; },
+    /** corredores pontilhados (esmaecidos) no ultimo quadro */
+    get esmaecidos() { return corr ? corr.esmaecidos : 0; },
   };
 }
 /** @typedef {Awaited<ReturnType<typeof criarMundo>>} Mundo */

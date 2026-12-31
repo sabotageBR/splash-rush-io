@@ -1,0 +1,18 @@
+[
+  {
+    "nome": "pelotao-na-largada",
+    "params": "novo&lang=en&semente=3&fase=1&auto",
+    "em": 1.6
+  },
+  {
+    "nome": "voo-do-atalho",
+    "params": "novo&lang=en&semente=3&fase=1&auto",
+    "em": 9.3
+  },
+  {
+    "nome": "manobra-na-rampa",
+    "params": "novo&lang=en&semente=3&fase=4&auto",
+    "js": "__jogo.rampa()",
+    "em": 4.3
+  }
+]

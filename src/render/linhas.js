@@ -32,11 +32,13 @@ export function criarLinhas(camera, rnd) {
 
   /**
    * @param {number} dt @param {number} alvo 0..1 (velocidade, voo, turbo) @param {number} v m/s
+   * @param {number} [parte] 0..1 quantas linhas mostrar (com a borda da tela borrada bastam menos)
    */
-  function atualizar(dt, alvo, v) {
+  function atualizar(dt, alvo, v, parte = 1) {
     forca += (alvo - forca) * (1 - Math.exp(-6 * dt));
     mat.opacity = forca * 0.55;
     malha.visible = forca > 0.02;
+    malha.count = Math.ceil(N * parte);
     if (!malha.visible) return;
     const vel = 14 + v * 1.7;
     for (let i = 0; i < N; i++) {
